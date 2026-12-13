@@ -13,8 +13,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/katbyte/go-kt/chttp"
 	"github.com/katbyte/go-kt/clog"
+	"github.com/katbyte/go-kt/httpc"
 )
 
 type Repo struct {
@@ -27,7 +27,7 @@ type Repo struct {
 
 func NewRepo(owner, name, token string) Repo {
 	clog.Log.Debugf("new gh: %s/%s (%s)", owner, name, maskToken(token))
-	return Repo{Owner: owner, Name: name, token: token, httpClient: chttp.NewHTTPClient("GitHub")}
+	return Repo{Owner: owner, Name: name, token: token, httpClient: httpc.New(httpc.Options{Name: "GitHub", Log: clog.Log}).Client}
 }
 
 func maskToken(t string) string {

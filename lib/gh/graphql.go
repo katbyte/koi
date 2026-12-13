@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/katbyte/go-kt/chttp"
 	"github.com/katbyte/go-kt/clog"
+	"github.com/katbyte/go-kt/httpc"
 )
 
 const endpoint = "https://api.github.com/graphql"
@@ -53,7 +53,7 @@ func NewClient(token string) *Client {
 			clog.Log.Warnf("ignoring unparseable KOI_GH_THROTTLE %q", v)
 		}
 	}
-	return &Client{token: token, httpClient: chttp.NewHTTPClient("GraphQL"), throttleGap: gap}
+	return &Client{token: token, httpClient: httpc.New(httpc.Options{Name: "GraphQL", Log: clog.Log}).Client, throttleGap: gap}
 }
 
 // repoVars builds the standard owner/name(/cursor) variable map.
@@ -184,7 +184,7 @@ func (c *Client) post(payload []byte) (body []byte, status int, err error) {
 	}
 	// every query here is a read that travels as a POST, so the shared
 	// client's retry-on-5xx is safe to keep
-	req = chttp.MarkRetrySafe(req)
+	req = httpc.MarkRetrySafe(req)
 	req.Header.Set("Authorization", "bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 

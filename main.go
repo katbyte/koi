@@ -6,7 +6,7 @@ import (
 	c "github.com/gookit/color"
 	"github.com/katbyte/go-kt/clog"
 	"github.com/katbyte/koi/cli"
-	"github.com/katbyte/koi/cli/close"
+	closecmd "github.com/katbyte/koi/cli/close"
 	"github.com/katbyte/koi/cli/label"
 	"github.com/katbyte/koi/cli/milestone"
 )
@@ -22,7 +22,7 @@ func main() {
 		clog.Log.Error(c.Sprintf("<red>koi: building cmd</> %v", err))
 		os.Exit(1)
 	}
-	cmd.AddCommand(close.Command(), close.ImportCommand(),
+	cmd.AddCommand(closecmd.Command(), closecmd.ImportCommand(),
 		milestone.Command(), label.Command())
 
 	if err := cmd.Execute(); err != nil {
