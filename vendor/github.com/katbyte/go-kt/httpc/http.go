@@ -7,12 +7,14 @@ package httpc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +56,12 @@ type Options struct {
 	TraceBody int
 	// Base is what sends the requests, under the retries and the trace; nil is NewBaseTransport. A test or a proxy hands in its own.
 	Base http.RoundTripper
+	// TLS is how NewBaseTransport checks a server's certificate, made by Certificate.TLS for one pinned by its fingerprint; nil is Go's own. With a
+	// Base of the caller's own it is not used: the certificate settings are then the caller's.
+	TLS *tls.Config
+	// IgnoreAnswerLength has Fetch read every answer as it comes, whatever length it states: for an API that states them wrong, which Fetch says in the log
+	// when it meets one. An answer is otherwise read into one piece of the length it states, at half the memory.
+	IgnoreAnswerLength bool
 }
 
 // Retry is when a request is sent again and how long after. The zero value is three tries, a second then two apart, for a 502, 503 or 504 and for a
@@ -156,7 +164,8 @@ func Tries(resp *http.Response) int {
 	return 0
 }
 
-// Client is an http.Client whose requests are retried and traced as its Options say, with Fetch added for an answer read whole.
+// Client is an http.Client whose requests are retried and traced as its Options say, with Fetch added for an answer read whole and FetchInto for one
+// read as it arrives.
 type Client struct {
 	*http.Client
 
@@ -182,38 +191,181 @@ var ErrTooLarge = errors.New("the answer is too large")
 // which a transport cannot do since the body is read after it returns; the usual rules on what may be re-sent, and how often, hold.
 func (c *Client) Fetch(req *http.Request, limit int64) (*http.Response, []byte, error) {
 	req, again := counted(req)
-	tries := c.o.Retry.tries()
 	for {
 		resp, err := c.Do(req)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		// one byte past the limit is read to know the answer went on; the largest limit there is has no byte past it, and is no limit
-		var answer io.Reader = resp.Body
-		if limit < math.MaxInt64 {
-			answer = io.LimitReader(resp.Body, limit+1)
+		read := sized
+		if c.o.IgnoreAnswerLength {
+			read = gathered
 		}
-		body, err := io.ReadAll(answer)
+		body, err := read(resp, limit)
 		_ = resp.Body.Close()
 		if err == nil {
 			if int64(len(body)) > limit {
-				return resp, nil, fmt.Errorf("%w: over %s, more than this client reads", ErrTooLarge, size(limit))
+				return resp, nil, tooLarge(limit)
 			}
+			c.noteLength(resp, len(body))
 
 			return resp, body, nil
 		}
 
-		if again.n >= tries-1 || !retrySafe(req) || !c.o.Retry.failed(err) || req.Context().Err() != nil || !rewind(req) {
-			return resp, nil, tried(fmt.Errorf("reading the answer: %w", err), again.n+1)
+		if err := c.askAgain(req, again, err); err != nil {
+			return resp, nil, err
+		}
+	}
+}
+
+// FetchInto sends a request as Fetch does, and hands its answer to read as it arrives rather than whole: a long list can be decoded a record at a
+// time, and its text never held at once. read sees the status and headers first, so it can read an error answer whole to report it. An answer that
+// stops part way is asked for again as Fetch asks, and read is called afresh for it, so it must start over each call. Past limit bytes, counted
+// after any unzipping, the answer is ErrTooLarge. The response comes back closed, with an empty body.
+func (c *Client) FetchInto(req *http.Request, limit int64, read func(resp *http.Response, body io.Reader) error) (*http.Response, error) {
+	req, again := counted(req)
+	for {
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil, err
 		}
 
-		wait := c.o.Retry.wait(again.n)
-		c.debugf("%s answer stopped part way (try %d of %d), asking again in %s: %v", c.o.Name, again.n+1, tries, wait, err)
-		again.n++
-		if !sleep(req.Context(), wait) {
-			return resp, nil, errors.Join(req.Context().Err(), err)
+		body := &metered{body: resp.Body, limit: limit}
+		err = read(resp, body)
+		_ = resp.Body.Close()
+		resp.Body = http.NoBody
+
+		switch {
+		case body.over:
+			return resp, tooLarge(limit)
+		case body.failed == nil:
+			return resp, err
 		}
+
+		if err := c.askAgain(req, again, body.failed); err != nil {
+			return resp, err
+		}
+	}
+}
+
+// metered is an answer's body as FetchInto hands it on. It refuses what passes the limit, and keeps the body's own failure apart from read's, since
+// only an answer that stopped part way is asked for again.
+type metered struct {
+	body  io.Reader
+	limit int64
+	came  int64
+	// over is an answer past the limit; failed the body's own failure, not its end
+	over   bool
+	failed error
+}
+
+func (m *metered) Read(p []byte) (int, error) {
+	if m.over {
+		return 0, tooLarge(m.limit)
+	}
+
+	n, err := m.body.Read(p)
+	m.came += int64(n)
+	if m.limit < math.MaxInt64 && m.came > m.limit {
+		m.over = true
+
+		return n - int(m.came-m.limit), tooLarge(m.limit)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		m.failed = err
+	}
+
+	return n, err
+}
+
+// tooLarge is the refusal of an answer longer than limit.
+func tooLarge(limit int64) error {
+	return fmt.Errorf("%w: over %s, more than this client reads", ErrTooLarge, size(limit))
+}
+
+// askAgain waits to ask again for an answer that stopped part way, or says why it will not: the usual rules on what may be re-sent, and how often,
+// hold.
+func (c *Client) askAgain(req *http.Request, again *resent, err error) error {
+	tries := c.o.Retry.tries()
+	if again.n >= tries-1 || !retrySafe(req) || !c.o.Retry.failed(err) || req.Context().Err() != nil || !rewind(req) {
+		return tried(fmt.Errorf("reading the answer: %w", err), again.n+1)
+	}
+
+	wait := c.o.Retry.wait(again.n)
+	c.debugf("%s answer stopped part way (try %d of %d), asking again in %s: %v", c.o.Name, again.n+1, tries, wait, err)
+	again.n++
+	if !sleep(req.Context(), wait) {
+		return errors.Join(req.Context().Err(), err)
+	}
+
+	return nil
+}
+
+// gathered is an answer's body read as it comes, whole, or up to one byte past the limit so a longer one is known for what it is. It costs about
+// twice the answer's size.
+func gathered(resp *http.Response, limit int64) ([]byte, error) {
+	// the largest limit there is has no byte past it, and is no limit
+	if limit == math.MaxInt64 {
+		return io.ReadAll(resp.Body)
+	}
+
+	return io.ReadAll(io.LimitReader(resp.Body, limit+1))
+}
+
+// sized is an answer's body as gathered gives it, at half the cost for an answer that says how long it is and fits: that one is read into one piece
+// of that size. What it says only sizes the read; an answer shorter or longer is still read as it came.
+func sized(resp *http.Response, limit int64) ([]byte, error) {
+	if resp.ContentLength <= 0 || resp.ContentLength > limit || resp.Body == http.NoBody {
+		return gathered(resp, limit)
+	}
+
+	// what is left of the limit once the piece is full is one byte past it at most, as in gathered
+	var answer io.Reader = resp.Body
+	if limit < math.MaxInt64 {
+		answer = io.LimitReader(resp.Body, limit+1)
+	}
+
+	body := make([]byte, resp.ContentLength)
+	for n := 0; n < len(body); {
+		m, err := answer.Read(body[n:])
+		n += m
+
+		// an answer that ends early and says nothing of it is taken as it came, as it always was
+		if errors.Is(err, io.EOF) {
+			return body[:n], nil
+		}
+		if err != nil {
+			return body[:n], err
+		}
+	}
+
+	// an answer longer than it said is still read whole
+	var more [1]byte
+	if _, err := io.ReadFull(answer, more[:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+
+		return body, err
+	}
+	rest, err := io.ReadAll(answer)
+
+	return slices.Concat(body, more[:], rest), err
+}
+
+// largeAnswer is the size from which an answer that stated no length is worth a line in the log.
+const largeAnswer = 1 << 20
+
+// noteLength logs an answer that was not the length it said, and a large one that said none. The first is an API to set IgnoreAnswerLength for; the second
+// was read at about twice its size, and shows whether a server's answers gain from stating one.
+func (c *Client) noteLength(resp *http.Response, came int) {
+	switch stated := resp.ContentLength; {
+	case stated >= 0 && int64(came) != stated && resp.Request != nil && resp.Request.Method != http.MethodHead:
+		c.debugf("%s answer said it was %d bytes and %d came", c.o.Name, stated, came)
+	case stated < 0 && came >= largeAnswer && resp.Uncompressed:
+		c.debugf("%s answer of %d bytes was sent compressed and so stated no length: reading it took about twice its size", c.o.Name, came)
+	case stated < 0 && came >= largeAnswer:
+		c.debugf("%s answer of %d bytes stated no length: reading it took about twice its size", c.o.Name, came)
 	}
 }
 
@@ -236,7 +388,7 @@ func size(n int64) string {
 }
 
 // NewBaseTransport is the default transport with timeouts so a stalled server fails fast: ten seconds to connect, ten for TLS, HeaderWait to start
-// answering. Exported for a caller that must build its own client.
+// answering. The server's certificate is checked as Options.TLS says. Exported for a caller that must build its own client.
 func NewBaseTransport(o Options) http.RoundTripper {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -249,6 +401,9 @@ func NewBaseTransport(o Options) http.RoundTripper {
 	c.ResponseHeaderTimeout = o.HeaderWait
 	if o.HeaderWait == 0 {
 		c.ResponseHeaderTimeout = DefaultHeaderWait
+	}
+	if o.TLS != nil {
+		c.TLSClientConfig = o.TLS
 	}
 
 	return c

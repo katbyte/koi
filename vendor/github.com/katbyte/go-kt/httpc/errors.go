@@ -1,6 +1,7 @@
 package httpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -227,14 +228,15 @@ const PreviewLen = 300
 // Preview is the start of a body for an error to carry: trimmed, cut at PreviewLen on a whole character with "..." for more, and its credentials
 // blanked (RedactJSON), a field cut off part way included.
 func Preview(body []byte) string {
-	s := strings.TrimSpace(string(body))
-	if len(s) <= PreviewLen {
-		return RedactJSON(s)
+	// trimmed and cut before it is made text, so a long page is not copied whole for the start of it
+	b := bytes.TrimSpace(body)
+	if len(b) <= PreviewLen {
+		return RedactJSON(string(b))
 	}
 	n := PreviewLen
-	for n > 0 && !utf8.RuneStart(s[n]) {
+	for n > 0 && !utf8.RuneStart(b[n]) {
 		n--
 	}
 
-	return RedactJSON(s[:n]) + "..."
+	return RedactJSON(string(b[:n])) + "..."
 }
